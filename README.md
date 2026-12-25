@@ -49,6 +49,7 @@ The application is divided into several logical sections:
 1. **Add URLs:**
    Paste your Archive.org links into the top text box. You can add one URL per line. The application supports:
    * **Item URLs:** (e.g., `https://archive.org/details/example-item`)
+   * **Download URLs:** (e.g., `https://archive.org/download/example-item`) downloads the whole item. A link to a single file or folder inside it downloads only that file or folder.
    * **Search URLs:** Paste an advanced search URL to download all items matching a query.
 
 2. **Select Output Folder:**

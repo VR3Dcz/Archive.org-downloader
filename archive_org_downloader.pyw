@@ -21,7 +21,7 @@ import requests
 import threading
 import tkinter as tk
 from tkinter import ttk, filedialog, scrolledtext, messagebox
-from urllib.parse import urlparse, parse_qs
+from urllib.parse import urlparse, parse_qs, unquote, quote
 
 __version__ = "1.3.0"
 
@@ -355,7 +355,15 @@ class ArchiveEngine:
                 return None
                 
             parsed = urlparse(clean_url)
-            if '/search' in parsed.path:
+            # /download/<identifier>[/<file or folder>], checked first so that
+            # a file or folder named "search" or "details" is not misrouted
+            if parsed.path.startswith('/download/'):
+                identifier, _, sub_path = parsed.path[len('/download/'):].partition('/')
+                if identifier:
+                    return {'type': 'download', 'identifier': identifier,
+                            'path': unquote(sub_path).strip('/')}
+
+            elif '/search' in parsed.path:
                 qs = parse_qs(parsed.query)
                 query_parts = []
                 
@@ -947,7 +955,8 @@ class DownloaderApp(tk.Tk):
         """Background process that queries Archive.org API to construct task manifests."""
         try:
             self.engine.send_log("INFO", "Initializing discovery sequence...")
-            all_identifiers = []
+            # identifier -> None (whole item) or a set of requested files/folders
+            selections = {}
 
             for url in urls:
                 if self.engine.is_discovery_aborted: 
@@ -958,16 +967,21 @@ class DownloaderApp(tk.Tk):
                     continue
                 
                 if parsed['type'] == 'search':
-                    all_identifiers.extend(self.engine.search_items(parsed['query']))
-                elif parsed['type'] == 'details':
-                    all_identifiers.append(parsed['identifier'])
+                    for found in self.engine.search_items(parsed['query']):
+                        selections[found] = None
+                elif parsed['type'] == 'details' or not parsed['path']:
+                    selections[parsed['identifier']] = None
+                else:
+                    paths = selections.setdefault(parsed['identifier'], set())
+                    # A whole-item request wins over individual files
+                    if paths is not None:
+                        paths.add(parsed['path'])
 
-            all_identifiers = list(dict.fromkeys(all_identifiers))
-            if not all_identifiers:
+            if not selections:
                 self.engine.send_log("WARNING", "No valid items found from provided URLs.")
                 return
 
-            for identifier in all_identifiers:
+            for identifier, wanted_paths in selections.items():
                 if self.engine.is_discovery_aborted: 
                     return
                 self.engine.send_log("INFO", f"Fetching metadata for '{identifier}'...")
@@ -1008,6 +1022,7 @@ class DownloaderApp(tk.Tk):
 
                 files_list = metadata.get('files') or []
                 item_tasks_added = 0
+                unmatched_paths = set(wanted_paths or ())
                 
                 for file_info in files_list:
                     if not isinstance(file_info, dict):
@@ -1018,6 +1033,13 @@ class DownloaderApp(tk.Tk):
                         continue
                         
                     filename_raw = str(filename_raw)
+                    if wanted_paths is not None:
+                        matches = {p for p in wanted_paths
+                                   if filename_raw == p or filename_raw.startswith(p + '/')}
+                        if not matches:
+                            continue
+                        unmatched_paths -= matches
+
                     if allowed_exts and not any(filename_raw.lower().endswith(ext) for ext in allowed_exts): 
                         continue
 
@@ -1032,7 +1054,7 @@ class DownloaderApp(tk.Tk):
                         continue
 
                     task = DownloadTask(
-                        url=f"{ARCHIVE_API_BASE}/download/{identifier}/{filename_raw}",
+                        url=f"{ARCHIVE_API_BASE}/download/{identifier}/{quote(filename_raw)}",
                         filepath=full_filepath,
                         expected_size=int(file_info.get('size', 0)),
                         item_identifier=identifier,
@@ -1042,6 +1064,9 @@ class DownloaderApp(tk.Tk):
                     )
                     self.engine.submit_task(task)
                     item_tasks_added += 1
+
+                for missing in sorted(unmatched_paths):
+                    self.engine.send_log("WARNING", f"[{identifier}] Not found in item: {missing}")
 
                 # Inform the UI to increment the maximum bar progressively
                 if item_tasks_added > 0:
