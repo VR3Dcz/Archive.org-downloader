@@ -6,7 +6,7 @@ Features a Producer-Consumer thread architecture, dynamic global bandwidth
 rate limiting (Token Bucket), Exponential Moving Average (EMA) speed tracking,
 accurate ETA calculations, deep directory structure parsing, and session persistence.
 
-Version: 1.3.0
+Version: 1.4.0
 License: MIT
 """
 
@@ -26,7 +26,7 @@ from tkinter import ttk, filedialog, messagebox
 from tkinter import font as tkfont
 from urllib.parse import urlparse, parse_qs, unquote, quote
 
-__version__ = "1.3.0"
+__version__ = "1.4.0"
 
 ARCHIVE_API_BASE = "https://archive.org"
 CONFIG_FILE = "config.json"
