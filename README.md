@@ -2,7 +2,7 @@
 
 Welcome to the **Archive.org Downloader**. This application provides a powerful, graphical, and thread-safe way to download collections and individual files from Archive.org. It is designed with enterprise-grade architecture to ensure your downloads are fast, resumable, and cryptographically verified.
 
-<img width="902" height="832" alt="screenshot" src="https://github.com/user-attachments/assets/bfbf95c3-263a-4f82-83dd-03fb8045d2b3" />
+<img width="1080" alt="screenshot" src="screenshot.png" />
 
 ## Table of Contents
 1. [Getting Started](#getting-started)
@@ -33,14 +33,15 @@ If you are running the application directly from the source code:
 
 ## Interface Overview
 
-The application is divided into several logical sections:
+The window has inputs on the left and live status on the right:
 
-* **URL Input Box:** The main text area where you paste Archive.org links.
-* **Settings Panel:** Contains controls for your output folder, file filters, concurrency, and speed limits.
-* **Control Buttons:** Start or globally cancel the download processes.
-* **Overall Progress:** Displays the total number of files processed versus the total discovered.
-* **Active Downloads:** A scrollable list showing real-time progress, speed, ETA, and individual controls for currently downloading files.
-* **Activity Log:** A console at the bottom providing detailed system events, warnings, and success messages.
+* **Links:** Paste your Archive.org links here, one per line.
+* **Options:** Output folder, file types, parallel downloads, speed limit, and the description option.
+* **Start download / Cancel all:** Start (also **Ctrl+Enter**) or globally cancel the download processes.
+* **Summary:** Current state, files processed, total speed, and remaining time.
+* **Downloads:** A scrollable list with progress, speed and ETA per file. Failed files show the reason.
+* **Activity log:** System events, warnings, and success messages. The tab shows how many new errors it holds.
+* **Theme switch:** System, Light, or Dark (top right). The choice is remembered.
 
 ---
 
@@ -56,10 +57,10 @@ The application is divided into several logical sections:
    Click **Browse...** to choose where the downloaded files should be saved. The application will automatically create sub-folders for each Archive.org item inside this directory.
 
 3. **Set Filters (Optional):**
-   If you only want specific file types, enter their extensions separated by commas in the **Allowed Extensions** box (e.g., `.mp3, .pdf, .zip`). Leave this field empty to download everything available in the item.
+   If you only want specific file types, enter their extensions separated by commas in the **File types** box (e.g., `.mp3, .pdf, .zip`). Leave this field empty to download everything available in the item.
 
 4. **Start Downloading:**
-   Click **Start / Queue Downloads**. The application will first discover all metadata and then begin downloading files according to your settings.
+   Click **Start download**. The application will first discover all metadata and then begin downloading files according to your settings.
 
 ---
 
@@ -78,7 +79,7 @@ If you want to use the internet while downloading massive archives, you can thro
 * This limit is applied *globally* across all active downloads using a strict Token Bucket algorithm. You can change this value on the fly without pausing your downloads.
 
 ### Individual Task Control
-In the **Active Downloads** section, you can click **Cancel** next to any specific file. If a file gets stuck or is canceled, the button changes to **Restart**, allowing you to re-queue the file instantly.
+In the **Downloads** list, you can click **Cancel** next to any specific file. If a file gets stuck or is canceled, the button changes to **Retry**, allowing you to re-queue the file instantly.
 
 ### Smart Resume & Integrity Checks
 * **Auto-Resume:** If you close the application or lose your internet connection, simply start the download again with the same URL and output folder. The application will automatically resume partially downloaded files exactly where it left off.

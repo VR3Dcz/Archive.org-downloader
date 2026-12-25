@@ -11,6 +11,7 @@ License: MIT
 """
 
 import os
+import sys
 import json
 import uuid
 import time
@@ -19,8 +20,10 @@ import hashlib
 import logging
 import requests
 import threading
+import subprocess
 import tkinter as tk
-from tkinter import ttk, filedialog, scrolledtext, messagebox
+from tkinter import ttk, filedialog, messagebox
+from tkinter import font as tkfont
 from urllib.parse import urlparse, parse_qs, unquote, quote
 
 __version__ = "1.3.0"
@@ -72,7 +75,8 @@ class ConfigManager:
             "bandwidth_value": "0",
             "bandwidth_unit": "MB/s",
             "download_description": True,
-            "last_urls": ""
+            "last_urls": "",
+            "theme": "system"
         }
 
     def load(self):
@@ -176,6 +180,49 @@ class DownloadTask:
         self.current_bytes = 0
 
 
+PALETTES = {
+    "light": {
+        "bg": "#f3f4f6", "surface": "#ffffff", "field": "#ffffff", "subtle": "#e9ebef",
+        "border": "#d8dbe1", "text": "#171a21", "muted": "#5b6270",
+        "accent": "#2456d6", "accent_hover": "#1c46b4", "on_accent": "#ffffff",
+        "success": "#18703a", "warning": "#8a5a00", "error": "#b3261e",
+    },
+    "dark": {
+        "bg": "#111318", "surface": "#1a1d24", "field": "#12151b", "subtle": "#262a33",
+        "border": "#333844", "text": "#e8eaf0", "muted": "#9aa1b0",
+        "accent": "#7aa2ff", "accent_hover": "#99b8ff", "on_accent": "#0b1020",
+        "success": "#5fce85", "warning": "#e5b567", "error": "#ff8a80",
+    },
+}
+
+
+def detect_system_theme():
+    """Returns 'dark' or 'light' according to the OS preference ('light' if unknown)."""
+    try:
+        if sys.platform == "win32":
+            import winreg
+            path = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, path) as key:
+                return "light" if winreg.QueryValueEx(key, "AppsUseLightTheme")[0] else "dark"
+        if sys.platform == "darwin":
+            result = subprocess.run(["defaults", "read", "-g", "AppleInterfaceStyle"],
+                                    capture_output=True, text=True, timeout=2)
+            return "dark" if "Dark" in result.stdout else "light"
+    except Exception:
+        pass
+    return "light"
+
+
+def enable_dpi_awareness():
+    """Prevents Windows from bitmap-stretching (blurring) the window on scaled displays."""
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            ctypes.windll.shcore.SetProcessDpiAwareness(1)
+        except Exception:
+            pass
+
+
 class ScrollableFrame(ttk.Frame):
     """
     A robust scrollable container using the tk.Canvas widget.
@@ -183,9 +230,9 @@ class ScrollableFrame(ttk.Frame):
     """
     def __init__(self, container, *args, **kwargs):
         super().__init__(container, *args, **kwargs)
-        self.canvas = tk.Canvas(self, highlightthickness=0, height=200)
+        self.canvas = tk.Canvas(self, highlightthickness=0, borderwidth=0, width=1, height=1)
         self.scrollbar = ttk.Scrollbar(self, orient="vertical", command=self.canvas.yview)
-        self.scrollable_frame = ttk.Frame(self.canvas)
+        self.scrollable_frame = ttk.Frame(self.canvas, style="Card.TFrame", borderwidth=0)
 
         self.scrollable_frame.bind(
             "<Configure>",
@@ -194,10 +241,29 @@ class ScrollableFrame(ttk.Frame):
 
         self.canvas_frame = self.canvas.create_window((0, 0), window=self.scrollable_frame, anchor="nw")
         self.canvas.bind("<Configure>", lambda e: self.canvas.itemconfig(self.canvas_frame, width=e.width))
-        self.canvas.configure(yscrollcommand=self.scrollbar.set)
+        self.canvas.configure(yscrollcommand=self._on_scroll)
 
         self.canvas.pack(side="left", fill="both", expand=True)
-        self.scrollbar.pack(side="right", fill="y")
+
+        for sequence in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+            self.bind_all(sequence, self._on_wheel, add="+")
+
+    def _on_scroll(self, first, last):
+        """Shows the scrollbar only when the content does not fit."""
+        self.scrollbar.set(first, last)
+        if float(first) <= 0.0 and float(last) >= 1.0:
+            self.scrollbar.pack_forget()
+        elif not self.scrollbar.winfo_manager():
+            self.scrollbar.pack(side="right", fill="y", before=self.canvas)
+
+    def _on_wheel(self, event):
+        """Scrolls the list only when the pointer is over it and there is something to scroll."""
+        if not str(event.widget).startswith(str(self)):
+            return
+        if self.scrollable_frame.winfo_height() <= self.canvas.winfo_height():
+            return
+        direction = -1 if (event.num == 4 or event.delta > 0) else 1
+        self.canvas.yview_scroll(direction * 3, "units")
 
 
 class ArchiveEngine:
@@ -565,9 +631,7 @@ class DownloaderApp(tk.Tk):
     """
     def __init__(self):
         super().__init__()
-        self.title("Archive.org Open-Source Downloader")
-        self.geometry("900x800")
-        self.minsize(800, 750)
+        self.title("Archive.org Downloader")
         
         self.config_manager = ConfigManager()
         self.app_config = self.config_manager.load()
@@ -580,12 +644,34 @@ class DownloaderApp(tk.Tk):
         
         # Ensures statistical parity between engine states and UI rendering
         self.stats = {'total': 0, 'completed': 0, 'success': 0, 'error': 0, 'cancelled': 0}
+        self.is_discovering = False
+        self.log_error_count = 0
         
+        theme = self.app_config.get("theme", "system")
+        self.var_theme = tk.StringVar(value=theme if theme in ("system", "light", "dark") else "system")
+        self.palette = None
+        
+        # All pixel dimensions are authored for 96 DPI and scaled from there
+        self.ui_scale = max(1.0, self.winfo_fpixels('1i') / 96.0)
+        width = min(self._px(1080), self.winfo_screenwidth() - self._px(40))
+        height = min(self._px(720), self.winfo_screenheight() - self._px(90))
+        self.geometry(f"{width}x{height}")
+        self.minsize(min(self._px(920), width), min(self._px(620), height))
+        
+        self._setup_fonts()
+        self.style = ttk.Style(self)
+        self.style.theme_use("clam")
+        
+        self._setup_check_indicator()
         self._build_ui()
+        self._apply_theme()
+        self._refresh_status()
         self.protocol("WM_DELETE_WINDOW", self._on_close)
+        self.bind("<Control-Return>", self._on_shortcut_start)
         
         # Start the non-blocking polling mechanism
         self.after(100, self._process_queue)
+        self.after(2000, self._watch_system_theme)
 
     def _setup_logging(self):
         """Initializes a thread-safe, external standard file logger."""
@@ -598,94 +684,374 @@ class DownloaderApp(tk.Tk):
             fh.setFormatter(formatter)
             self.file_logger.addHandler(fh)
 
-    def _build_ui(self):
-        """Constructs and packs all GUI elements and initializes them with loaded config."""
-        main_frame = ttk.Frame(self, padding="10")
-        main_frame.pack(fill=tk.BOTH, expand=True)
+    # ------------------------------------------------------------------ theming
 
-        ttk.Label(main_frame, text="Archive.org URLs (One per line):").pack(anchor=tk.W)
-        self.text_urls = tk.Text(main_frame, height=4, width=50)
-        self.text_urls.pack(fill=tk.X, pady=(0, 10))
+    def _px(self, value):
+        return int(round(value * self.ui_scale))
+
+    def _setup_fonts(self):
+        """Derives the type scale from the platform's native UI and monospace fonts."""
+        base = tkfont.nametofont("TkDefaultFont")
+        family = base.actual("family")
+        base.configure(size=10)
+        tkfont.nametofont("TkTextFont").configure(family=family, size=10)
+        mono = tkfont.nametofont("TkFixedFont").actual("family")
+        
+        self.font_body = base
+        self.font_small = tkfont.Font(family=family, size=9)
+        self.font_strong = tkfont.Font(family=family, size=10, weight="bold")
+        self.font_heading = tkfont.Font(family=family, size=15, weight="bold")
+        self.font_mono = tkfont.Font(family=mono, size=9)
+
+    def _setup_check_indicator(self):
+        """Replaces the clam cross with a check mark; the images are repainted per theme."""
+        size = self._px(16)
+        self.img_unchecked = tk.PhotoImage(width=size, height=size)
+        self.img_checked = tk.PhotoImage(width=size, height=size)
+        self.style.element_create("Check.indicator", "image", self.img_unchecked,
+                                  ("selected", self.img_checked), width=size + self._px(8), sticky="w")
+        self.style.layout("TCheckbutton", [("Checkbutton.padding", {"sticky": "nswe", "children": [
+            ("Check.indicator", {"side": "left", "sticky": ""}),
+            ("Checkbutton.focus", {"side": "left", "sticky": "", "children": [
+                ("Checkbutton.label", {"sticky": "nswe"})]})]})])
+
+    def _paint_check_indicator(self, colors):
+        size = self.img_checked.width()
+        for image, fill, edge in ((self.img_unchecked, colors["field"], colors["muted"]),
+                                  (self.img_checked, colors["accent"], colors["accent"])):
+            image.put(edge, to=(0, 0, size, size))
+            image.put(fill, to=(1, 1, size - 1, size - 1))
+        # Two strokes of the check mark, in coordinates relative to the box size
+        stroke = max(2, size // 8)
+        for (x0, y0), (x1, y1) in (((0.22, 0.48), (0.42, 0.68)), ((0.42, 0.68), (0.78, 0.30))):
+            for i in range(size + 1):
+                x = int((x0 + (x1 - x0) * i / size) * size)
+                y = int((y0 + (y1 - y0) * i / size) * size)
+                self.img_checked.put(colors["on_accent"], to=(x, y, x + stroke, y + stroke))
+
+    def _resolved_theme(self):
+        choice = self.var_theme.get()
+        return detect_system_theme() if choice == "system" else choice
+
+    def _apply_theme(self):
+        """(Re)styles every widget from the active palette. Safe to call at any time."""
+        name = self._resolved_theme()
+        self.active_theme = name
+        c = self.palette = PALETTES[name]
+        px = self._px
+        s = self.style
+        
+        self.configure(bg=c["bg"])
+        s.configure(".", background=c["bg"], foreground=c["text"], font=self.font_body,
+                    bordercolor=c["border"], lightcolor=c["surface"], darkcolor=c["surface"],
+                    troughcolor=c["subtle"], focuscolor=c["accent"],
+                    selectbackground=c["accent"], selectforeground=c["on_accent"],
+                    insertcolor=c["text"])
+        
+        s.configure("TFrame", background=c["bg"])
+        s.configure("Card.TFrame", background=c["surface"], relief="solid", borderwidth=1,
+                    bordercolor=c["border"], lightcolor=c["surface"], darkcolor=c["surface"])
+        s.configure("Surface.TFrame", background=c["surface"])
+        s.configure("Divider.TFrame", background=c["border"])
+        
+        for style_name, fg, bg, font in (
+            ("Heading.TLabel", c["text"], c["bg"], self.font_heading),
+            ("Sub.TLabel", c["muted"], c["bg"], self.font_small),
+            ("Card.TLabel", c["text"], c["surface"], self.font_body),
+            ("Strong.TLabel", c["text"], c["surface"], self.font_strong),
+            ("Status.TLabel", c["text"], c["surface"], self.font_heading),
+            ("Muted.TLabel", c["muted"], c["surface"], self.font_small),
+            ("Success.TLabel", c["success"], c["surface"], self.font_small),
+            ("Warning.TLabel", c["warning"], c["surface"], self.font_small),
+            ("Error.TLabel", c["error"], c["surface"], self.font_small),
+        ):
+            s.configure(style_name, foreground=fg, background=bg, font=font)
+        
+        # Buttons: secondary by default, accent for the single primary action
+        s.configure("TButton", padding=(px(12), px(5)), background=c["surface"], foreground=c["text"],
+                    bordercolor=c["border"], lightcolor=c["surface"], darkcolor=c["surface"],
+                    relief="solid", anchor="center")
+        s.map("TButton",
+              background=[("disabled", c["surface"]), ("pressed", c["border"]), ("active", c["subtle"])],
+              lightcolor=[("pressed", c["border"]), ("active", c["subtle"])],
+              darkcolor=[("pressed", c["border"]), ("active", c["subtle"])],
+              foreground=[("disabled", c["muted"])],
+              bordercolor=[("focus", c["accent"])])
+        
+        s.configure("Primary.TButton", padding=(px(12), px(8)), font=self.font_strong,
+                    background=c["accent"], foreground=c["on_accent"], bordercolor=c["accent"],
+                    lightcolor=c["accent"], darkcolor=c["accent"], focuscolor=c["on_accent"])
+        s.map("Primary.TButton",
+              background=[("disabled", c["subtle"]), ("active", c["accent_hover"])],
+              lightcolor=[("disabled", c["subtle"]), ("active", c["accent_hover"])],
+              darkcolor=[("disabled", c["subtle"]), ("active", c["accent_hover"])],
+              bordercolor=[("disabled", c["subtle"]), ("focus", c["text"])],
+              foreground=[("disabled", c["muted"])])
+        
+        # Segmented control (radio buttons without the indicator)
+        s.layout("Seg.TRadiobutton", [("Button.border", {"sticky": "nswe", "children": [
+            ("Button.focus", {"sticky": "nswe", "children": [
+                ("Button.padding", {"sticky": "nswe", "children": [
+                    ("Button.label", {"sticky": "nswe"})]})]})]})])
+        s.configure("Seg.TRadiobutton", padding=(px(10), px(3)), anchor="center", relief="solid",
+                    font=self.font_small, background=c["surface"], foreground=c["muted"],
+                    bordercolor=c["border"], lightcolor=c["surface"], darkcolor=c["surface"])
+        s.map("Seg.TRadiobutton",
+              background=[("selected", c["accent"]), ("active", c["subtle"])],
+              lightcolor=[("selected", c["accent"]), ("active", c["subtle"])],
+              darkcolor=[("selected", c["accent"]), ("active", c["subtle"])],
+              foreground=[("selected", c["on_accent"]), ("active", c["text"])],
+              bordercolor=[("focus", c["text"]), ("selected", c["accent"])])
+        
+        for field in ("TEntry", "TSpinbox"):
+            s.configure(field, padding=px(5), fieldbackground=c["field"], foreground=c["text"],
+                        bordercolor=c["border"], lightcolor=c["field"], darkcolor=c["field"],
+                        arrowcolor=c["text"], arrowsize=px(11), background=c["surface"])
+            s.map(field,
+                  fieldbackground=[("readonly", c["subtle"]), ("disabled", c["subtle"])],
+                  lightcolor=[("focus", c["accent"])],
+                  bordercolor=[("focus", c["accent"])],
+                  foreground=[("disabled", c["muted"])])
+        
+        s.configure("TCheckbutton", background=c["surface"], foreground=c["text"])
+        s.map("TCheckbutton", background=[("active", c["surface"])])
+        self._paint_check_indicator(c)
+        
+        for bar, color, thickness in (("Overall.Horizontal.TProgressbar", c["accent"], 8),
+                                      ("Task.Horizontal.TProgressbar", c["accent"], 5)):
+            s.configure(bar, background=color, troughcolor=c["subtle"], bordercolor=c["subtle"],
+                        lightcolor=color, darkcolor=color, thickness=px(thickness))
+        
+        s.configure("Vertical.TScrollbar", background=c["subtle"], troughcolor=c["surface"],
+                    bordercolor=c["surface"], lightcolor=c["subtle"], darkcolor=c["subtle"],
+                    arrowcolor=c["muted"], arrowsize=px(12))
+        s.map("Vertical.TScrollbar", background=[("active", c["border"])])
+        
+        # Classic Tk widgets are not covered by ttk styles
+        for text in (self.text_urls, self.log_area):
+            text.configure(bg=c["field"], fg=c["text"], insertbackground=c["text"],
+                           selectbackground=c["accent"], selectforeground=c["on_accent"])
+        self.text_urls.configure(highlightbackground=c["border"], highlightcolor=c["accent"])
+        self.log_area.configure(bg=c["surface"])
+        self.lbl_placeholder.configure(bg=c["field"], fg=c["muted"])
+        self.scroll_frame.canvas.configure(bg=c["surface"])
+        for level, color in (("INFO", c["muted"]), ("SUCCESS", c["success"]),
+                             ("WARNING", c["warning"]), ("ERROR", c["error"])):
+            self.log_area.tag_config(level, foreground=color)
+        
+        self._apply_titlebar_theme(name == "dark")
+
+    def _apply_titlebar_theme(self, dark):
+        """Matches the native Windows title bar to the theme (no-op elsewhere)."""
+        if sys.platform != "win32":
+            return
+        try:
+            import ctypes
+            self.update_idletasks()
+            hwnd = ctypes.windll.user32.GetParent(self.winfo_id())
+            value = ctypes.c_int(1 if dark else 0)
+            ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, 20, ctypes.byref(value), ctypes.sizeof(value))
+        except Exception:
+            pass
+
+    def _watch_system_theme(self):
+        """Follows live OS theme changes while 'System' is selected (cheap on Windows only)."""
+        if sys.platform == "win32":
+            if self.var_theme.get() == "system" and detect_system_theme() != self.active_theme:
+                self._apply_theme()
+            self.after(2000, self._watch_system_theme)
+
+    # ------------------------------------------------------------------- layout
+
+    def _segmented(self, parent, variable, options, command=None):
+        frame = ttk.Frame(parent, style="Surface.TFrame")
+        for value, label in options:
+            ttk.Radiobutton(frame, text=label, value=value, variable=variable,
+                            style="Seg.TRadiobutton", command=command).pack(side=tk.LEFT)
+        return frame
+
+    def _build_ui(self):
+        """Header on top, inputs in a fixed left column, live status in the flexible right one."""
+        px = self._px
+        root = ttk.Frame(self, padding=px(16))
+        root.pack(fill=tk.BOTH, expand=True)
+        root.columnconfigure(0, minsize=px(360))
+        root.columnconfigure(1, weight=1)
+        root.rowconfigure(1, weight=1)
+        
+        header = ttk.Frame(root)
+        header.grid(row=0, column=0, columnspan=2, sticky=tk.EW, pady=(0, px(14)))
+        titles = ttk.Frame(header)
+        titles.pack(side=tk.LEFT)
+        ttk.Label(titles, text="Archive.org Downloader", style="Heading.TLabel").pack(anchor=tk.W)
+        ttk.Label(titles, text=f"Version {__version__}", style="Sub.TLabel").pack(anchor=tk.W)
+        self._segmented(header, self.var_theme,
+                        (("system", "System"), ("light", "Light"), ("dark", "Dark")),
+                        command=self._apply_theme).pack(side=tk.RIGHT)
+        
+        left = ttk.Frame(root)
+        left.grid(row=1, column=0, sticky=tk.NSEW, padx=(0, px(14)))
+        right = ttk.Frame(root)
+        right.grid(row=1, column=1, sticky=tk.NSEW)
+        
+        self._build_inputs(left)
+        self._build_status(right)
+
+    def _build_inputs(self, parent):
+        px = self._px
+        parent.columnconfigure(0, weight=1)
+        parent.rowconfigure(0, weight=1)
+        
+        # --- Links
+        links = ttk.Frame(parent, style="Card.TFrame", padding=px(14))
+        links.grid(row=0, column=0, sticky=tk.NSEW, pady=(0, px(10)))
+        ttk.Label(links, text="Links", style="Strong.TLabel").pack(anchor=tk.W)
+        ttk.Label(links, text="One item, file or search URL per line", style="Muted.TLabel").pack(anchor=tk.W, pady=(0, px(6)))
+        self.text_urls = tk.Text(links, height=4, width=1, wrap="char", undo=True, font=self.font_mono,
+                                 relief="flat", borderwidth=0, highlightthickness=1, padx=px(8), pady=px(6))
+        self.text_urls.pack(fill=tk.BOTH, expand=True)
+        self.lbl_placeholder = tk.Label(self.text_urls, text="https://archive.org/details/\u2026",
+                                        font=self.font_mono, borderwidth=0, cursor="xterm")
+        self.lbl_placeholder.bind("<Button-1>", lambda e: self.text_urls.focus_set())
+        self.text_urls.bind("<<Modified>>", self._on_urls_modified)
+        self.text_urls.bind("<Tab>", self._focus_next)
+        self.text_urls.bind("<Control-Return>", self._on_shortcut_start)
         
         # Restore previously unfinished session URLs
         self.text_urls.insert("1.0", self.app_config.get("last_urls", ""))
-
-        config_frame = ttk.LabelFrame(main_frame, text="Settings", padding="10")
-        config_frame.pack(fill=tk.X, pady=(0, 10))
-
-        # Row 0: Folder Selection
-        ttk.Label(config_frame, text="Download Folder:").grid(row=0, column=0, sticky=tk.W)
+        self._on_urls_modified()
+        
+        # --- Options
+        options = ttk.Frame(parent, style="Card.TFrame", padding=px(14))
+        options.grid(row=1, column=0, sticky=tk.EW, pady=(0, px(10)))
+        options.columnconfigure(0, weight=1)
+        
+        ttk.Label(options, text="Save to", style="Muted.TLabel").grid(row=0, column=0, columnspan=2, sticky=tk.W)
         self.var_folder = tk.StringVar(value=self.app_config["download_folder"])
-        ttk.Entry(config_frame, textvariable=self.var_folder, state='readonly').grid(row=0, column=1, columnspan=2, sticky=tk.EW, padx=5)
-        ttk.Button(config_frame, text="Browse...", command=self._browse_folder).grid(row=0, column=3)
-
-        # Row 1: Extensions Filtering
-        ttk.Label(config_frame, text="Allowed Extensions:").grid(row=1, column=0, sticky=tk.W, pady=5)
+        folder_entry = ttk.Entry(options, textvariable=self.var_folder, state='readonly', width=1)
+        folder_entry.grid(row=1, column=0, sticky=tk.NSEW, padx=(0, px(6)))
+        folder_entry.bind("<Configure>", lambda e: folder_entry.xview_moveto(1))
+        self.var_folder.trace_add("write", lambda *a: folder_entry.after_idle(folder_entry.xview_moveto, 1))
+        ttk.Button(options, text="Browse\u2026", command=self._browse_folder).grid(row=1, column=1, sticky=tk.NSEW)
+        
+        ttk.Label(options, text="File types (e.g. .mp3, .pdf \u2013 empty means all)", style="Muted.TLabel").grid(
+            row=2, column=0, columnspan=2, sticky=tk.W, pady=(px(10), 0))
         self.var_exts = tk.StringVar(value=self.app_config["allowed_extensions"])
-        ttk.Entry(config_frame, textvariable=self.var_exts).grid(row=1, column=1, columnspan=2, sticky=tk.EW, padx=5, pady=5)
-        ttk.Label(config_frame, text="(e.g. .mp3, .pdf | Empty = all)", foreground="gray").grid(row=1, column=3, sticky=tk.W)
-
-        # Row 2: Concurrency & Dynamic Rate Limiting
-        ttk.Label(config_frame, text="Parallel Downloads:").grid(row=2, column=0, sticky=tk.W, pady=5)
+        ttk.Entry(options, textvariable=self.var_exts, width=1).grid(row=3, column=0, columnspan=2, sticky=tk.EW)
+        
+        limits = ttk.Frame(options, style="Surface.TFrame")
+        limits.grid(row=4, column=0, columnspan=2, sticky=tk.EW, pady=(px(10), 0))
+        ttk.Label(limits, text="Parallel downloads", style="Muted.TLabel").grid(row=0, column=0, sticky=tk.W)
+        ttk.Label(limits, text="Speed limit (0 = none)", style="Muted.TLabel").grid(row=0, column=1, sticky=tk.W, padx=(px(14), 0))
+        
         self.var_workers = tk.IntVar(value=self.app_config["parallel_downloads"])
-        ttk.Spinbox(config_frame, from_=1, to=20, textvariable=self.var_workers, width=5).grid(row=2, column=1, sticky=tk.W, padx=5, pady=5)
+        ttk.Spinbox(limits, from_=1, to=20, textvariable=self.var_workers, width=8).grid(row=1, column=0, sticky=tk.W)
         
-        ttk.Label(config_frame, text="Speed Limit (0 = Max):").grid(row=2, column=2, sticky=tk.E, padx=5, pady=5)
-        
-        bw_frame = ttk.Frame(config_frame)
-        bw_frame.grid(row=2, column=3, sticky=tk.W, pady=5)
-        
+        bandwidth = ttk.Frame(limits, style="Surface.TFrame")
+        bandwidth.grid(row=1, column=1, sticky=tk.W, padx=(px(14), 0))
         self.var_bw_val = tk.StringVar(value=self.app_config["bandwidth_value"])
-        ttk.Entry(bw_frame, textvariable=self.var_bw_val, width=8).pack(side=tk.LEFT)
-        
+        ttk.Entry(bandwidth, textvariable=self.var_bw_val, width=7).pack(side=tk.LEFT, padx=(0, px(6)))
         self.var_bw_unit = tk.StringVar(value=self.app_config["bandwidth_unit"])
-        cb_unit = ttk.Combobox(bw_frame, textvariable=self.var_bw_unit, values=["KB/s", "MB/s"], state="readonly", width=6)
-        cb_unit.pack(side=tk.LEFT, padx=(5, 0))
+        self._segmented(bandwidth, self.var_bw_unit, (("KB/s", "KB/s"), ("MB/s", "MB/s"))).pack(side=tk.LEFT)
         
         self.var_bw_val.trace_add("write", self._on_bandwidth_change)
         self.var_bw_unit.trace_add("write", self._on_bandwidth_change)
-
-        # Row 3: HTML Description Checkbox
+        
+        # The worker pool is created once, so later changes need an app restart
+        self.lbl_workers_note = ttk.Label(limits, text="Restart the app to change the parallel count.", style="Muted.TLabel")
+        self.lbl_workers_note.grid(row=2, column=0, columnspan=2, sticky=tk.W, pady=(px(4), 0))
+        self.lbl_workers_note.grid_remove()
+        
         self.var_download_desc = tk.BooleanVar(value=self.app_config["download_description"])
-        cb_desc = ttk.Checkbutton(config_frame, text="Download Description (HTML)", variable=self.var_download_desc)
-        cb_desc.grid(row=3, column=0, columnspan=4, sticky=tk.W, pady=5)
+        ttk.Checkbutton(options, text="Save item description (HTML)", variable=self.var_download_desc).grid(
+            row=5, column=0, columnspan=2, sticky=tk.W, pady=(px(10), 0))
         
-        config_frame.columnconfigure(1, weight=1)
+        # --- Actions
+        actions = ttk.Frame(parent)
+        actions.grid(row=2, column=0, sticky=tk.EW)
+        actions.columnconfigure(0, weight=1)
+        self.btn_start = ttk.Button(actions, text="Start download", style="Primary.TButton", command=self._start_process)
+        self.btn_start.grid(row=0, column=0, sticky=tk.NSEW, padx=(0, px(8)))
+        self.btn_stop = ttk.Button(actions, text="Cancel all", command=self._stop_process, state=tk.DISABLED)
+        self.btn_stop.grid(row=0, column=1, sticky=tk.NSEW)
 
-        # Action Buttons
-        btn_frame = ttk.Frame(main_frame)
-        btn_frame.pack(fill=tk.X, pady=(0, 10))
+    def _build_status(self, parent):
+        px = self._px
+        parent.columnconfigure(0, weight=1)
+        parent.rowconfigure(2, weight=1)
         
-        self.btn_start = ttk.Button(btn_frame, text="Start / Queue Downloads", command=self._start_process)
-        self.btn_start.pack(side=tk.LEFT, padx=5)
+        # --- Summary
+        summary = ttk.Frame(parent, style="Card.TFrame", padding=px(14))
+        summary.grid(row=0, column=0, sticky=tk.EW, pady=(0, px(10)))
+        summary.columnconfigure(0, weight=1)
+        self.lbl_status = ttk.Label(summary, style="Status.TLabel")
+        self.lbl_status.grid(row=0, column=0, sticky=tk.W)
+        self.lbl_global_speed = ttk.Label(summary, style="Strong.TLabel")
+        self.lbl_global_speed.grid(row=0, column=1, sticky=tk.E)
+        self.prog_overall = ttk.Progressbar(summary, orient=tk.HORIZONTAL, mode='determinate',
+                                            style="Overall.Horizontal.TProgressbar")
+        self.prog_overall.grid(row=1, column=0, columnspan=2, sticky=tk.EW, pady=px(8))
+        self.lbl_overall = ttk.Label(summary, style="Muted.TLabel")
+        self.lbl_overall.grid(row=2, column=0, sticky=tk.W)
+        self.lbl_eta = ttk.Label(summary, style="Muted.TLabel")
+        self.lbl_eta.grid(row=2, column=1, sticky=tk.E)
         
-        self.btn_stop = ttk.Button(btn_frame, text="Cancel All & Stop", command=self._stop_process, state=tk.DISABLED)
-        self.btn_stop.pack(side=tk.LEFT, padx=5)
-
-        # Overall Progress & Speed Indicators
-        info_frame = ttk.Frame(main_frame)
-        info_frame.pack(fill=tk.X)
-        self.lbl_overall = ttk.Label(info_frame, text="Overall Progress: 0/0 files")
-        self.lbl_overall.pack(side=tk.LEFT)
-        self.lbl_global_speed = ttk.Label(info_frame, text="Total Speed: 0 B/s | ETA: --:--", foreground="#0066cc")
-        self.lbl_global_speed.pack(side=tk.RIGHT)
+        # --- View switcher
+        self.var_view = tk.StringVar(value="downloads")
+        switcher = ttk.Frame(parent, style="Surface.TFrame")
+        switcher.grid(row=1, column=0, sticky=tk.W, pady=(0, px(8)))
+        ttk.Radiobutton(switcher, text="Downloads", value="downloads", variable=self.var_view,
+                        style="Seg.TRadiobutton", command=self._show_view).pack(side=tk.LEFT)
+        self.btn_log_view = ttk.Radiobutton(switcher, text="Activity log", value="log", variable=self.var_view,
+                                            style="Seg.TRadiobutton", command=self._show_view)
+        self.btn_log_view.pack(side=tk.LEFT)
         
-        self.prog_overall = ttk.Progressbar(main_frame, orient=tk.HORIZONTAL, mode='determinate')
-        self.prog_overall.pack(fill=tk.X, pady=(5, 10))
+        # --- Downloads list
+        self.view_downloads = ttk.Frame(parent, style="Card.TFrame", padding=px(2))
+        self.view_downloads.grid(row=2, column=0, sticky=tk.NSEW)
+        self.scroll_frame = ScrollableFrame(self.view_downloads, style="Surface.TFrame")
+        self.scroll_frame.pack(fill=tk.BOTH, expand=True)
+        self.lbl_empty = ttk.Label(self.view_downloads, style="Muted.TLabel", justify="center",
+                                   text="No active downloads.\nAdd links on the left, then press Start (Ctrl+Enter).")
+        
+        # --- Log
+        self.view_log = ttk.Frame(parent, style="Card.TFrame", padding=px(2))
+        self.view_log.grid(row=2, column=0, sticky=tk.NSEW)
+        scrollbar = ttk.Scrollbar(self.view_log, orient="vertical")
+        scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
+        self.log_area = tk.Text(self.view_log, width=1, height=1, wrap="word", state=tk.DISABLED,
+                                font=self.font_mono, relief="flat", borderwidth=0, highlightthickness=0,
+                                padx=px(10), pady=px(8), yscrollcommand=scrollbar.set)
+        self.log_area.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        scrollbar.config(command=self.log_area.yview)
+        
+        self._show_view()
 
-        # Active Tasks Area
-        ttk.Label(main_frame, text="Active Downloads:").pack(anchor=tk.W)
-        self.scroll_frame = ScrollableFrame(main_frame)
-        self.scroll_frame.pack(fill=tk.X, pady=(0, 10))
+    # ----------------------------------------------------------------- behavior
 
-        # Logs Console
-        ttk.Label(main_frame, text="Activity Log:").pack(anchor=tk.W)
-        self.log_area = scrolledtext.ScrolledText(main_frame, height=8, state=tk.DISABLED, bg="#1e1e1e", fg="#cccccc", font=("Consolas", 9))
-        self.log_area.pack(fill=tk.BOTH, expand=True)
-        self.log_area.tag_config("INFO", foreground="#4fc1ff")
-        self.log_area.tag_config("SUCCESS", foreground="#4ebd5e")
-        self.log_area.tag_config("WARNING", foreground="#d7ba7d")
-        self.log_area.tag_config("ERROR", foreground="#f44747")
+    def _show_view(self):
+        if self.var_view.get() == "log":
+            self.view_log.tkraise()
+            self.log_error_count = 0
+            self.btn_log_view.config(text="Activity log")
+        else:
+            self.view_downloads.tkraise()
+
+    def _on_urls_modified(self, event=None):
+        if self.text_urls.get("1.0", "end-1c"):
+            self.lbl_placeholder.place_forget()
+        else:
+            self.lbl_placeholder.place(x=self._px(8), y=self._px(6))
+        self.text_urls.edit_modified(False)
+
+    def _focus_next(self, event):
+        event.widget.tk_focusNext().focus_set()
+        return "break"
+
+    def _on_shortcut_start(self, event=None):
+        if self.btn_start.instate(["!disabled"]):
+            self._start_process()
+        return "break"
 
     def _browse_folder(self):
         folder = filedialog.askdirectory(initialdir=self.var_folder.get())
@@ -730,6 +1096,12 @@ class DownloaderApp(tk.Tk):
         self.log_area.insert(tk.END, f"[{level}] {message}\n", level)
         self.log_area.see(tk.END)
         self.log_area.config(state=tk.DISABLED)
+        
+        # Surface unseen errors on the tab, since the log may be hidden
+        if level == "ERROR" and self.var_view.get() != "log":
+            self.log_error_count += 1
+            self.btn_log_view.config(text=f"Activity log ({self.log_error_count} new errors)"
+                                     if self.log_error_count > 1 else "Activity log (1 new error)")
 
     def _print_final_summary(self):
         """Generates a highly visible summary block in the log upon full completion."""
@@ -746,28 +1118,103 @@ class DownloaderApp(tk.Tk):
         self._log_to_gui("SUCCESS", summary)
         self.btn_stop.config(state=tk.DISABLED)
 
+    def _check_batch_finished(self):
+        """Prints the summary once every counted file has reached a final state."""
+        if self.stats['total'] > 0 and self.stats['completed'] == self.stats['total']:
+            self._print_final_summary()
+
+    def _refresh_status(self):
+        """Derives the headline, counters and empty state from the statistical model."""
+        total, done = self.stats['total'], self.stats['completed']
+        running = total > done
+        
+        if self.is_discovering and not running:
+            status = "Looking up files\u2026"
+        elif running:
+            status = f"Downloading \u2013 {int(done * 100 / total)}%"
+        elif total == 0:
+            status = "Ready"
+        elif self.stats['error']:
+            status = "Finished with errors"
+        elif self.stats['cancelled']:
+            status = "Stopped"
+        else:
+            status = "All files downloaded"
+        self.lbl_status.config(text=status)
+        
+        if total == 0:
+            detail = "Nothing queued"
+        else:
+            detail = f"{done} of {total} files processed"
+            in_progress = sum(1 for ui in self.active_tasks_ui.values() if ui['last_status'] == 'started')
+            waiting = max(0, total - done - in_progress)
+            if waiting:
+                detail += f"  \u00b7  {waiting} waiting"
+            for key, label in (('error', "failed"), ('cancelled', "cancelled")):
+                if self.stats[key]:
+                    detail += f"  \u00b7  {self.stats[key]} {label}"
+        self.lbl_overall.config(text=detail)
+        
+        if not running:
+            self.lbl_global_speed.config(text="")
+            self.lbl_eta.config(text="")
+        
+        if self.active_tasks_ui:
+            self.lbl_empty.place_forget()
+        else:
+            self.lbl_empty.place(relx=0.5, rely=0.5, anchor="center")
+            self.lbl_empty.lift()
+
+    def _fit_text(self, text, font, max_width):
+        """Middle-truncates so that both the start of a name and its extension stay readable."""
+        if max_width <= 1 or font.measure(text) <= max_width:
+            return text
+        low, high = 2, len(text)
+        while low < high:
+            keep = (low + high + 1) // 2
+            candidate = text[:keep - keep // 2] + "\u2026" + text[-(keep // 2):]
+            if font.measure(candidate) <= max_width:
+                low = keep
+            else:
+                high = keep - 1
+        return text[:low - low // 2] + "\u2026" + text[-(low // 2):]
+
     def _create_task_ui(self, task_id, filename, total_size):
         """Generates dynamic row elements for actively downloading files."""
         if task_id in self.active_tasks_ui: 
+            # A restarted task has been picked up by a worker again
+            self.active_tasks_ui[task_id]['last_status'] = 'started'
+            self._set_detail(task_id, "Starting\u2026")
+            self._refresh_status()
             return
 
-        row_frame = ttk.Frame(self.scroll_frame.scrollable_frame)
-        row_frame.pack(fill=tk.X, pady=2, padx=5)
+        px = self._px
+        row_frame = ttk.Frame(self.scroll_frame.scrollable_frame, style="Surface.TFrame")
+        row_frame.pack(fill=tk.X)
+        body = ttk.Frame(row_frame, style="Surface.TFrame", padding=(px(12), px(10)))
+        body.pack(fill=tk.X)
+        ttk.Frame(row_frame, style="Divider.TFrame", height=1).pack(fill=tk.X)
+        body.columnconfigure(0, weight=1)
         
-        lbl = ttk.Label(row_frame, text=filename, width=30, anchor="w")
-        lbl.pack(side=tk.LEFT, padx=(0, 10))
+        name_lbl = ttk.Label(body, style="Card.TLabel", width=1, anchor="w")
+        name_lbl.grid(row=0, column=0, sticky=tk.EW)
+        name_lbl.bind("<Configure>", lambda e: name_lbl.config(
+            text=self._fit_text(filename, self.font_body, e.width - px(4))))
         
-        prog = ttk.Progressbar(row_frame, orient=tk.HORIZONTAL, mode='determinate', maximum=total_size)
-        prog.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        pct_lbl = ttk.Label(body, text="0%", style="Muted.TLabel", anchor="e")
+        pct_lbl.grid(row=0, column=1, sticky=tk.E, padx=(px(8), 0))
         
-        pct_lbl = ttk.Label(row_frame, text="0%", width=6, anchor="e")
-        pct_lbl.pack(side=tk.LEFT, padx=(5, 5))
+        prog = ttk.Progressbar(body, orient=tk.HORIZONTAL, mode='determinate', maximum=max(1, total_size),
+                               style="Task.Horizontal.TProgressbar")
+        prog.grid(row=1, column=0, columnspan=2, sticky=tk.EW, pady=px(6))
         
-        spd_lbl = ttk.Label(row_frame, text="0 B/s | --:--", width=18, anchor="e", foreground="gray")
-        spd_lbl.pack(side=tk.LEFT, padx=(0, 10))
-
-        btn_action = ttk.Button(row_frame, text="Cancel", width=8, command=lambda: self._cancel_single_task(task_id))
-        btn_action.pack(side=tk.LEFT)
+        spd_lbl = ttk.Label(body, text=f"Starting\u2026  \u00b7  {format_size(total_size)}",
+                            style="Muted.TLabel", width=1, anchor="w")
+        spd_lbl.grid(row=2, column=0, columnspan=2, sticky=tk.EW)
+        spd_lbl.bind("<Configure>", lambda e: spd_lbl.config(wraplength=e.width))
+        
+        btn_action = ttk.Button(body, text="Cancel", width=8, command=lambda: self._cancel_single_task(task_id))
+        btn_action.grid(row=0, column=2, rowspan=3, padx=(px(14), 0))
 
         self.active_tasks_ui[task_id] = {
             'frame': row_frame,
@@ -778,6 +1225,11 @@ class DownloaderApp(tk.Tk):
             'last_status': 'started',
             'total': total_size
         }
+        self._refresh_status()
+
+    def _set_detail(self, task_id, text, style="Muted.TLabel"):
+        if task_id in self.active_tasks_ui:
+            self.active_tasks_ui[task_id]['spd_lbl'].config(text=text, style=style)
 
     def _update_task_ui(self, task_id, current_bytes, speed_bps=0, eta_seconds=-1):
         """Updates values for dynamic UI rows."""
@@ -786,23 +1238,24 @@ class DownloaderApp(tk.Tk):
             ui['prog']['value'] = current_bytes
             if ui['total'] > 0:
                 percent = int((current_bytes / ui['total']) * 100)
-                ui['pct_lbl'].config(text=f"{percent}%", foreground="")
+                ui['pct_lbl'].config(text=f"{percent}%")
             if speed_bps >= 0 and eta_seconds >= 0:
-                ui['spd_lbl'].config(text=f"{format_size(speed_bps)}/s | {format_time(eta_seconds)}")
+                self._set_detail(task_id, f"{format_size(current_bytes)} of {format_size(ui['total'])}"
+                                          f"  \u00b7  {format_size(speed_bps)}/s"
+                                          f"  \u00b7  {format_time(eta_seconds)} left")
 
-    def _set_task_ui_state(self, task_id, lbl_text, btn_text, btn_cmd, color=""):
-        """Modifies button configuration for specific states (e.g. Cancel -> Restart)."""
+    def _set_task_ui_state(self, task_id, detail, btn_text, btn_cmd, style="Muted.TLabel"):
+        """Modifies button configuration for specific states (e.g. Cancel -> Retry)."""
         if task_id in self.active_tasks_ui:
-            ui = self.active_tasks_ui[task_id]
-            ui['pct_lbl'].config(text=lbl_text, foreground=color)
-            ui['spd_lbl'].config(text="")
-            ui['btn'].config(text=btn_text, command=lambda: btn_cmd(task_id))
+            self._set_detail(task_id, detail, style)
+            self.active_tasks_ui[task_id]['btn'].config(text=btn_text, command=lambda: btn_cmd(task_id))
 
     def _remove_task_ui(self, task_id):
         """Cleans up UI elements to prevent memory leaks after completion."""
         if task_id in self.active_tasks_ui:
             self.active_tasks_ui[task_id]['frame'].destroy()
             del self.active_tasks_ui[task_id]
+            self._refresh_status()
 
     def _cancel_single_task(self, task_id):
         if self.engine: 
@@ -820,18 +1273,20 @@ class DownloaderApp(tk.Tk):
                 self.stats['error'] = max(0, self.stats['error'] - 1)
                 
             self.stats['completed'] = max(0, self.stats['completed'] - 1)
-            self._update_overall_progress()
             
-            self._set_task_ui_state(task_id, "0%", "Cancel", self._cancel_single_task)
+            self._set_task_ui_state(task_id, "Waiting in queue\u2026", "Cancel", self._cancel_single_task)
             self.active_tasks_ui[task_id]['prog']['value'] = 0
-            self.active_tasks_ui[task_id]['last_status'] = 'started'
+            self.active_tasks_ui[task_id]['pct_lbl'].config(text="0%")
+            self.active_tasks_ui[task_id]['last_status'] = 'queued'
+            self.btn_stop.config(state=tk.NORMAL)
+            self._update_overall_progress()
             self.engine.restart_task(task_id)
 
     def _update_overall_progress(self):
         """Synchronizes the visual progress bar with the statistical model."""
-        self.lbl_overall.config(text=f"Overall Progress: {self.stats['completed']}/{self.stats['total']} files")
-        self.prog_overall['maximum'] = self.stats['total']
+        self.prog_overall['maximum'] = max(1, self.stats['total'])
         self.prog_overall['value'] = self.stats['completed']
+        self._refresh_status()
 
     def _process_queue(self):
         """
@@ -867,34 +1322,37 @@ class DownloaderApp(tk.Tk):
                         elif status == 'error': self.stats['error'] += 1
                         elif status == 'cancelled': self.stats['cancelled'] += 1
                         
-                        self._update_overall_progress()
-                        
                         if status == 'done':
                             self._remove_task_ui(task_id)
-                        else:
+                        elif task_id in self.active_tasks_ui:
                             # Keep failed/cancelled items visible for restart actions
-                            if task_id in self.active_tasks_ui:
-                                self.active_tasks_ui[task_id]['last_status'] = status
-                                if status == 'cancelled':
-                                    self._set_task_ui_state(task_id, "Cancelled", "Restart", self._restart_single_task, "orange")
-                                elif status == 'error':
-                                    self._set_task_ui_state(task_id, "Error", "Restart", self._restart_single_task, "red")
+                            self.active_tasks_ui[task_id]['last_status'] = status
+                            if status == 'cancelled':
+                                self._set_task_ui_state(task_id, "Cancelled", "Retry", self._restart_single_task, "Warning.TLabel")
+                            else:
+                                reason = " ".join(str(msg.get('error_msg', "")).split())
+                                self._set_task_ui_state(task_id, f"Failed: {reason}" if reason else "Failed",
+                                                        "Retry", self._restart_single_task, "Error.TLabel")
 
-                        # Deterministic Check: Triggers summary exactly once when all queued items finish
-                        if self.stats['total'] > 0 and self.stats['completed'] == self.stats['total']:
-                            self._print_final_summary()
+                        self._update_overall_progress()
+
+                        # While discovery runs, more files may follow; 'process_finished' checks then
+                        if not self.is_discovering:
+                            self._check_batch_finished()
                 
                 elif msg_type == 'global_speed_update':
                     if self.stats['completed'] < self.stats['total']:
-                        spd_str = format_size(msg['speed_bps'])
-                        eta_str = format_time(msg['eta_seconds'])
-                        self.lbl_global_speed.config(text=f"Total Speed: {spd_str}/s | ETA: {eta_str}")
-                    else:
-                        self.lbl_global_speed.config(text="Total Speed: 0 B/s | ETA: --:--")
+                        self.lbl_global_speed.config(text=f"{format_size(msg['speed_bps'])}/s")
+                        self.lbl_eta.config(text=f"{format_time(msg['eta_seconds'])} remaining")
                 
                 elif msg_type == 'process_finished':
                     # Allows users to continuously feed new URLs into the engine
+                    self.is_discovering = False
                     self.btn_start.config(state=tk.NORMAL)
+                    if self.stats['total'] == 0:
+                        self.btn_stop.config(state=tk.DISABLED)
+                    self._check_batch_finished()
+                    self._refresh_status()
 
                 self.message_queue.task_done()
         except queue.Empty:
@@ -925,6 +1383,7 @@ class DownloaderApp(tk.Tk):
             for widget in self.scroll_frame.scrollable_frame.winfo_children():
                 widget.destroy()
             self.active_tasks_ui.clear()
+            self.scroll_frame.canvas.yview_moveto(0)
             self._update_overall_progress()
             self._log_to_gui("INFO", "--- New Download Session ---")
 
@@ -939,10 +1398,15 @@ class DownloaderApp(tk.Tk):
                 self.var_workers.set(3)
             bw_limit = self._get_current_bandwidth_limit()
             self.engine = ArchiveEngine(self.message_queue, workers, bw_limit)
+            self.lbl_workers_note.grid()
         
         self.engine.is_discovery_aborted = False
+        self.is_discovering = True
         self.btn_stop.config(state=tk.NORMAL)
         self.btn_start.config(state=tk.DISABLED)
+        self.var_view.set("downloads")
+        self._show_view()
+        self._refresh_status()
         
         # Offload URL discovery to a background thread to prevent GUI freezing
         threading.Thread(
@@ -1021,7 +1485,7 @@ class DownloaderApp(tk.Tk):
                             self.engine.send_log("ERROR", f"[{identifier}] Failed to save description.html: {os_err}")
 
                 files_list = metadata.get('files') or []
-                item_tasks_added = 0
+                item_tasks = []
                 unmatched_paths = set(wanted_paths or ())
                 
                 for file_info in files_list:
@@ -1062,15 +1526,16 @@ class DownloaderApp(tk.Tk):
                         md5=file_info.get('md5'),
                         sha1=file_info.get('sha1')
                     )
-                    self.engine.submit_task(task)
-                    item_tasks_added += 1
+                    item_tasks.append(task)
 
                 for missing in sorted(unmatched_paths):
                     self.engine.send_log("WARNING", f"[{identifier}] Not found in item: {missing}")
 
-                # Inform the UI to increment the maximum bar progressively
-                if item_tasks_added > 0:
-                    self.message_queue.put({'type': 'tasks_added', 'count': item_tasks_added})
+                # The count must reach the UI queue before the first worker can report a result
+                if item_tasks:
+                    self.message_queue.put({'type': 'tasks_added', 'count': len(item_tasks)})
+                    for task in item_tasks:
+                        self.engine.submit_task(task)
             
         except Exception as critical_err:
             # Prevents silent background thread crashes (Anti-pattern mitigation)
@@ -1086,7 +1551,8 @@ class DownloaderApp(tk.Tk):
             self.engine.cancel_all()
             self.btn_stop.config(state=tk.DISABLED)
             self.btn_start.config(state=tk.NORMAL)
-            self.lbl_global_speed.config(text="Total Speed: 0 B/s | ETA: --:--")
+            self.lbl_global_speed.config(text="")
+            self.lbl_eta.config(text="")
 
     def _on_close(self):
         """Handles application shutdown gracefully and saves session configurations."""
@@ -1107,7 +1573,8 @@ class DownloaderApp(tk.Tk):
                 "bandwidth_value": self.var_bw_val.get(),
                 "bandwidth_unit": self.var_bw_unit.get(),
                 "download_description": self.var_download_desc.get(),
-                "last_urls": urls_to_save
+                "last_urls": urls_to_save,
+                "theme": self.var_theme.get()
             })
             self.config_manager.save(self.app_config)
         except Exception:
@@ -1122,5 +1589,6 @@ class DownloaderApp(tk.Tk):
 
 
 if __name__ == "__main__":
+    enable_dpi_awareness()
     app = DownloaderApp()
     app.mainloop()
